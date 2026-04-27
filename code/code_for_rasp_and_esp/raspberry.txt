@@ -1,0 +1,339 @@
+#!/usr/bin/env python3
+import os
+import time
+import subprocess
+from datetime import datetime, timezone
+from typing import Optional, Tuple
+
+import requests
+from dotenv import load_dotenv
+from ultralytics import YOLO
+from supabase import create_client
+
+# Зареждане на .env преди четене на променливите
+load_dotenv()
+
+# -------------------------
+# Config (.env)
+# -------------------------
+SUPABASE_URL = os.environ["SUPABASE_URL"]
+SUPABASE_KEY = os.environ["SUPABASE_SERVICE_KEY"]
+BUCKET = os.environ.get("SUPABASE_BUCKET", "photos")
+DEVICE_ID = os.environ.get("DEVICE_ID", "icopi-001")
+
+# Resend (email)
+RESEND_API_KEY = os.environ.get("RESEND_API_KEY", "").strip()
+RESEND_FROM = os.environ.get(
+    "RESEND_FROM", "AnimalGuard <onboarding@resend.dev>"
+).strip()
+
+# Detection settings
+CONF_THRESHOLD = float(os.environ.get("CONF_THRESHOLD", "0.6"))
+DETECT_EVERY_SEC = float(os.environ.get("DETECT_EVERY_SEC", "4.0"))
+POLL_LIVE_EVERY_SEC = float(os.environ.get("POLL_LIVE_EVERY_SEC", "1.0"))
+
+# Camera
+CAPTURED_FILE = os.environ.get("CAPTURED_FILE", "capture.jpg")
+CAMERA_CMD = ["rpicam-still", "--zsl", "-o", CAPTURED_FILE]
+
+# Targets
+TARGET_CLASSES = [
+    "dog", "cat", "person", "bird",
+    "horse", "sheep", "cow",
+    "elephant", "bear", "zebra", "giraffe",
+]
+
+# -------------------------
+# UART (Pi -> ESP32)
+# -------------------------
+UART_ENABLED = os.environ.get("UART_ENABLED", "1") == "1"
+UART_PORT = os.environ.get("UART_PORT", "/dev/serial0")
+UART_BAUD = int(os.environ.get("UART_BAUD", "9600"))
+
+UART_CODES = {
+    "dog": "0001",
+    "cat": "0010",
+    "bird": "0011",
+    "person": "0100",
+    "horse": "0101",
+    "sheep": "0110",
+    "cow": "0111",
+    "bear": "1000",
+    "elephant": "1001",
+    "zebra": "1010",
+    "giraffe": "1011",
+}
+
+
+def send_uart_code(label: str):
+    if not UART_ENABLED:
+        return
+
+    code = UART_CODES.get(label)
+    if not code:
+        print(f"(uart) no code for label={label} -> skip")
+        return
+
+    try:
+        import serial  # pyserial
+        with serial.Serial(UART_PORT, baudrate=UART_BAUD, timeout=1) as ser:
+            ser.write(code.encode("ascii"))
+        print(f"(uart) sent {label}:{code} -> {UART_PORT}@{UART_BAUD}")
+    except Exception as e:
+        print(f"(uart) failed: {e}")
+
+
+# -------------------------
+# Live server control
+# -------------------------
+LIVE_DIR = os.path.expanduser("~/animal-guard-live")
+LIVE_VENV_PY = os.path.join(LIVE_DIR, ".venv", "bin", "python")
+LIVE_SCRIPT = os.path.join(LIVE_DIR, "stream_server.py")
+
+
+def start_live_server() -> subprocess.Popen:
+    print("\n=== STARTING LIVESTREAM ===")
+    return subprocess.Popen(
+        [LIVE_VENV_PY, LIVE_SCRIPT],
+        cwd=LIVE_DIR,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.STDOUT,
+    )
+
+
+def stop_live_server(proc: subprocess.Popen):
+    print("\n=== STOPPING LIVESTREAM ===")
+    try:
+        proc.terminate()
+        proc.wait(timeout=5)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    time.sleep(1.0)
+
+
+# -------------------------
+# Supabase / Model
+# -------------------------
+supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
+MODEL = YOLO("yolov8n.pt")
+
+
+def get_device_settings() -> dict:
+    """
+    Чете: guard_enabled, notify_email, livestream_enabled
+    Връща {} при грешка.
+    """
+    try:
+        res = (
+            supabase.table("device_settings")
+            .select("guard_enabled, notify_email, livestream_enabled")
+            .eq("device_id", DEVICE_ID)
+            .maybe_single()
+            .execute()
+        )
+        return res.data or {}
+    except Exception as e:
+        print("(settings) error:", e)
+        return {}
+
+
+# -------------------------
+# Core pipeline
+# -------------------------
+def capture_image() -> str:
+    subprocess.run(CAMERA_CMD, check=True)
+    if not os.path.exists(CAPTURED_FILE):
+        raise RuntimeError("Capture failed (file not created)")
+    return CAPTURED_FILE
+
+
+def pick_best_interesting_detection(results) -> Optional[Tuple[str, float]]:
+    boxes = results.boxes
+    if boxes is None or len(boxes) == 0:
+        return None
+
+    names = results.names
+    best = None  # (label, conf)
+
+    for cls, conf in zip(boxes.cls, boxes.conf):
+        label = names[int(cls)]
+        confidence = float(conf)
+        print("Detected:", label, round(confidence, 3))
+
+        if label in TARGET_CLASSES and confidence >= CONF_THRESHOLD:
+            if best is None or confidence > best[1]:
+                best = (label, confidence)
+
+    return best
+
+
+def upload_image(path: str) -> str:
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    storage_path = f"{DEVICE_ID}/{ts}.jpg"
+
+    with open(path, "rb") as f:
+        data = f.read()
+
+    supabase.storage.from_(BUCKET).upload(
+        storage_path,
+        data,
+        {"content-type": "image/jpeg"},
+    )
+    return storage_path
+
+
+def insert_event(label: str, confidence: float, storage_path: str):
+    payload = {
+        "device_id": DEVICE_ID,
+        "type": "animal" if label != "person" else "person",
+        "label": label,
+        "confidence": float(confidence),
+        "image_path": storage_path,
+        "captured_at": datetime.now(timezone.utc).isoformat(),
+    }
+    supabase.table("events").insert(payload).execute()
+
+
+def send_resend_email(to_email: str, subject: str, html: str):
+    if not RESEND_API_KEY:
+        print("(email) RESEND_API_KEY missing -> skip")
+        return
+
+    try:
+        r = requests.post(
+            "https://api.resend.com/emails",
+            headers={
+                "Authorization": f"Bearer {RESEND_API_KEY}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "from": RESEND_FROM,
+                "to": [to_email],
+                "subject": subject,
+                "html": html,
+            },
+            timeout=15,
+        )
+        if 200 <= r.status_code < 300:
+            print("(email) sent ✅")
+        else:
+            print(f"(email) failed: {r.status_code} {r.text}")
+    except Exception as e:
+        print("(email) error:", e)
+
+
+def run_detection_once():
+    settings = get_device_settings()
+    guard_enabled = bool(settings.get("guard_enabled", False))
+    notify_email = (settings.get("notify_email") or "").strip() or None
+
+    print("\n--- Detection cycle ---")
+    print("Guard:", "ON" if guard_enabled else "OFF")
+
+    img_path = capture_image()
+
+    print("2) Running YOLO...")
+    results = MODEL(img_path)[0]
+
+    best = pick_best_interesting_detection(results)
+    if not best:
+        print("Nothing interesting.")
+        return
+
+    label, conf = best
+
+    # Човек се обработва само ако Guard Mode е включен
+    if label == "person" and not guard_enabled:
+        print("Person ignored (guard OFF)")
+        return
+
+    print(f"3) Interesting: {label} {conf:.2f}")
+    print("4) Uploading image...")
+    storage_path = upload_image(img_path)
+
+    print("5) Inserting event...")
+    insert_event(label, conf, storage_path)
+
+    # ESP32 управлява звуковата сигнализация чрез UART
+    send_uart_code(label)
+
+    print("DONE ✅", "->", storage_path)
+
+    # Имейл само за човек + guard ON + наличен email
+    if label == "person" and guard_enabled:
+        if notify_email:
+            subject = f"AnimalGuard ALERT: person detected ({DEVICE_ID})"
+            html = f"""
+            <h2>AnimalGuard Alert</h2>
+            <p><b>Device:</b> {DEVICE_ID}</p>
+            <p><b>Detected:</b> {label} ({conf:.2f})</p>
+            <p><b>Time (UTC):</b> {datetime.now(timezone.utc).isoformat()}</p>
+            <p><b>Storage path:</b> {storage_path}</p>
+            """
+            print("6) Sending alert email...")
+            send_resend_email(notify_email, subject, html)
+        else:
+            print("(email) Guard ON but notify_email is empty -> no email sent")
+
+
+# -------------------------
+# Main controller loop
+# -------------------------
+def main():
+    print(f"Controller started (device_id={DEVICE_ID})")
+    print(f"Detect every: {DETECT_EVERY_SEC}s | Poll live every: {POLL_LIVE_EVERY_SEC}s")
+    if UART_ENABLED:
+        print(f"(uart) enabled: {UART_PORT}@{UART_BAUD}")
+    else:
+        print("(uart) disabled")
+
+    live_proc: Optional[subprocess.Popen] = None
+    live_mode = False
+
+    while True:
+        settings = get_device_settings()
+        want_live = bool(settings.get("livestream_enabled", False))
+
+        # Включване на livestream
+        if want_live and not live_mode:
+            try:
+                live_proc = start_live_server()
+                live_mode = True
+                print("Livestream ON (detection paused)")
+            except Exception as e:
+                print("(live) start error:", e)
+                live_mode = False
+                live_proc = None
+
+        # Изключване на livestream
+        if not want_live and live_mode:
+            if live_proc:
+                stop_live_server(live_proc)
+            live_proc = None
+            live_mode = False
+            print("Livestream OFF -> back to detection")
+
+        # Ако live върви, само проверяваме състоянието
+        if live_mode:
+            if live_proc and live_proc.poll() is not None:
+                print("(live) crashed -> back to detection")
+                live_mode = False
+                live_proc = None
+
+            time.sleep(POLL_LIVE_EVERY_SEC)
+            continue
+
+        # Detection mode
+        try:
+            run_detection_once()
+        except Exception as e:
+            print("(detect) error:", e)
+
+        time.sleep(DETECT_EVERY_SEC)
+
+
+if __name__ == "__main__":
+    main()

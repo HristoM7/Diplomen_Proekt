@@ -1,0 +1,51 @@
+from machine import Pin, UART
+import time
+uart = UART(1, baudrate=9600, tx=17, rx=16)
+buzzer = Pin(25, Pin.OUT)
+# Таблица: код -> (име, базова продължителност)
+LOOKUP = {
+    b"0001": ("dog", 0.4),
+    b"0010": ("cat", 0.4),
+    b"0011": ("bird", 0.3),
+    b"0100": ("person", 0.8),
+    b"0101": ("horse", 0.5),
+    b"0110": ("sheep", 0.5),
+    b"0111": ("cow", 0.5),
+    b"1000": ("bear", 0.8),
+    b"1001": ("elephant", 0.8),
+    b"1010": ("zebra", 0.5),
+    b"1011": ("giraffe", 0.5),
+}
+def beep(duration=0.3):
+    buzzer.value(1)
+    time.sleep(duration)
+    buzzer.value(0)
+def alarm_pattern(name):
+    # Кратка серия
+    for _ in range(3):
+        beep(0.08)
+        time.sleep(0.08)
+    time.sleep(0.1)
+    # По-дълъг сигнал за човек
+    if name == "person":
+        beep(0.8)
+    else:
+        beep(0.3)
+print("ESP32 UART alarm ready (9600 baud).")
+buf = b""
+while True:
+    if uart.any():
+        data = [uart.read](http://uart.read)()
+        if data:
+            buf += data
+            # Четем по 4 байта
+            while len(buf) >= 4:
+                code = buf[:4]
+                buf = buf[4:]
+                if code in LOOKUP:
+                    name, dur = LOOKUP[code]
+                    print("Received:", name, code)
+                    alarm_pattern(name)
+                else:
+                    print("Unknown code:", code)
+    time.sleep(0.02)
